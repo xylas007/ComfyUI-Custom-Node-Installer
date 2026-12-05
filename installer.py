@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from urllib.parse import urlparse
 
 import requests
@@ -173,11 +174,12 @@ def find_installed():
                 dis = disabled or n.endswith(".disabled")
                 clean = n[:-9] if n.endswith(".disabled") else n
                 remote = _read_git_remote(p)
-                out.append({"dir": n, "path": p, "isfile": False, "disabled": dis, "remote": remote,
+                out.append({"dir": n, "path": p, "rel": os.path.relpath(p, base).replace("\\", "/"),
+                            "isfile": False, "disabled": dis, "remote": remote,
                             "norm": norm_url(remote) if remote else None,
                             "branch": _read_branch(p), "key": _norm_name(clean)})
             elif n.endswith(".py") and n != "__init__.py" and not disabled:
-                out.append({"dir": n, "path": p, "isfile": True, "disabled": False, "remote": None,
+                out.append({"dir": n, "path": p, "rel": n, "isfile": True, "disabled": False, "remote": None,
                             "norm": None, "branch": "", "key": _norm_name(n)})
 
     scan(base, False)
@@ -205,6 +207,12 @@ def list_installed_git(exclude_dir=None):
         url = re.sub(r"//[^/@]+@", "//", it["remote"])  # strip embedded credentials
         res.append({"dir": it["dir"], "url": url, "branch": it["branch"]})
     return res
+
+
+def merge_tokens(t):
+    t = t or {}
+    return {"github": (t.get("github") or "").strip()
+            or os.environ.get("GITHUB_TOKEN", "") or os.environ.get("GH_TOKEN", "")}
 
 
 # --------------------------------------------------------------------------
@@ -346,6 +354,8 @@ HEX_REF = re.compile(r"^[0-9a-f]{7,40}$", re.I)
 
 
 def process_entry(entry, opts, tokens, mode, st, cancel):
+    if entry.get("zip_upload"):
+        return process_zip(entry, opts, st, cancel)
     parsed = parse_repo(entry.get("url"))
     ref = (entry.get("ref") or "").strip() or parsed["ref"]
     base = cn_dir()
@@ -441,6 +451,289 @@ def process_entry(entry, opts, tokens, mode, st, cancel):
 
 
 # --------------------------------------------------------------------------
+# zip upload
+# --------------------------------------------------------------------------
+UPLOADS = {}  # upload_id -> {"path", "filename", "t"}
+
+
+def _safe_name(n):
+    return re.sub(r"[^\w.\- ]", "_", (n or "").strip()).strip(" .")
+
+
+def _strip_archive_suffix(n):
+    return re.sub(r"-(main|master)$", "", n, flags=re.I) or n
+
+
+def _zip_plan(z, zip_filename, name_override):
+    """-> (members, plans, total_uncompressed). Raises ValueError for unsafe / non-node zips."""
+    members, total = [], 0
+    for i in z.infolist():
+        n = i.filename.replace("\\", "/")
+        if n.startswith("__MACOSX/") or n.endswith(".DS_Store"):
+            continue
+        if n.startswith("/") or re.match(r"^[A-Za-z]:", n) or ".." in n.split("/"):
+            raise ValueError(f"Unsafe path inside the zip: {i.filename}")
+        if ((i.external_attr >> 16) & 0o170000) == 0o120000:
+            raise ValueError("The zip contains symbolic links - refusing to extract it")
+        total += i.file_size
+        members.append((n, i))
+    plain = [n for n, _ in members]
+    stem = _safe_name(_strip_archive_suffix(os.path.splitext(os.path.basename(zip_filename or "node.zip"))[0])) or "custom_node"
+    inits = [n for n in plain if n == "__init__.py" or n.endswith("/__init__.py")]
+    plans = []
+    if inits:
+        depth = min(n.count("/") for n in inits)
+        for r in sorted({n[: -len("__init__.py")] for n in inits if n.count("/") == depth}):
+            nm = stem if r == "" else _safe_name(_strip_archive_suffix(r.rstrip("/").split("/")[-1]))
+            plans.append({"prefix": r, "name": nm or stem, "single": False})
+    else:
+        for n in plain:
+            if n.endswith(".py") and "/" not in n:
+                plans.append({"prefix": n, "name": n, "single": True})
+        if not plans:
+            raise ValueError("No __init__.py found - this doesn't look like a ComfyUI custom node zip")
+    if len({p["name"] for p in plans}) != len(plans):
+        raise ValueError("The zip contains several node folders with the same name")
+    if name_override and len(plans) == 1 and not plans[0]["single"]:
+        plans[0]["name"] = _safe_name(name_override) or plans[0]["name"]
+    return members, plans, total
+
+
+def _drop_upload(upload_id):
+    up = UPLOADS.pop(upload_id, None)
+    if up:
+        try:
+            os.remove(up["path"])
+        except OSError:
+            pass
+
+
+def process_zip(entry, opts, st, cancel):
+    upload_id = entry.get("zip_upload")
+    up = UPLOADS.get(upload_id)
+    if not up or not os.path.isfile(up["path"]):
+        raise ValueError("The uploaded zip is gone - please upload it again")
+    base = cn_dir()
+    overwrite = bool(entry.get("overwrite"))
+    tmpdir, keep, names, warns = None, False, [], []
+    try:
+        st.update(state="installing", msg="reading zip")
+        with zipfile.ZipFile(up["path"]) as z:
+            members, plans, total = _zip_plan(z, up["filename"], entry.get("name"))
+            names = [p["name"] for p in plans]
+            conflicts = [n for n in names if os.path.lexists(os.path.join(base, n))]
+            if conflicts and not overwrite:
+                keep = True  # keep the upload so the user can choose "replace"
+                st.update(state="conflict", name=", ".join(conflicts), msg="already exists: " + ", ".join(conflicts))
+                return
+            free = shutil.disk_usage(base).free
+            if free < total * 1.2 + 200 * 1024 * 1024:
+                raise ValueError(f"Not enough disk space (zip expands to {total/2**30:.1f} GB, free {free/2**30:.1f} GB)")
+            tmpdir = tempfile.mkdtemp(prefix=".mli_zip_", dir=base)
+            for p in plans:
+                st.update(state="installing", name=p["name"], msg="extracting")
+                out_root = os.path.join(tmpdir, p["name"])
+                if p["single"]:
+                    with z.open(p["prefix"]) as src, open(out_root, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    continue
+                os.makedirs(out_root, exist_ok=True)
+                root_abs = os.path.abspath(out_root)
+                for n, info in members:
+                    if cancel.is_set():
+                        raise Cancelled()
+                    if not n.startswith(p["prefix"]) or n == p["prefix"]:
+                        continue
+                    target = os.path.abspath(os.path.join(out_root, n[len(p["prefix"]):]))
+                    if not (target == root_abs or target.startswith(root_abs + os.sep)):
+                        raise ValueError(f"Unsafe path inside the zip: {n}")
+                    if n.endswith("/"):
+                        os.makedirs(target, exist_ok=True)
+                    else:
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        with z.open(info) as src, open(target, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+        env = dict(os.environ)
+        for p in plans:
+            dest = os.path.join(base, p["name"])
+            if os.path.lexists(dest):
+                if os.path.isdir(dest) and not os.path.islink(dest):
+                    _rmtree(dest)
+                else:
+                    os.remove(dest)
+            shutil.move(os.path.join(tmpdir, p["name"]), dest)
+            if not p["single"]:
+                w = install_deps(dest, opts, st, cancel, env)
+                if w:
+                    warns.append(f"{p['name']}: {w}")
+        st.update(state="warning" if warns else "done", name=", ".join(names),
+                  msg="; ".join(warns) if warns else "restart needed")
+    finally:
+        if tmpdir and os.path.isdir(tmpdir):
+            _rmtree(tmpdir)
+        if not keep:
+            _drop_upload(upload_id)
+
+
+def purge_old_uploads(max_age=7200):
+    now = time.time()
+    for uid, up in list(UPLOADS.items()):
+        if now - up.get("t", now) > max_age:
+            _drop_upload(uid)
+
+
+# --------------------------------------------------------------------------
+# uninstall / installed overview
+# --------------------------------------------------------------------------
+def list_installed_all(self_dir=None):
+    res = []
+    for it in find_installed():
+        kind = "file" if it["isfile"] else ("git" if it["remote"] else "local")
+        res.append({
+            "rel": it["rel"], "dir": it["dir"], "kind": kind, "disabled": it["disabled"],
+            "url": re.sub(r"//[^/@]+@", "//", it["remote"]) if it["remote"] else "",
+            "branch": it["branch"],
+            "self": bool(self_dir and os.path.abspath(it["path"]) == os.path.abspath(self_dir)),
+        })
+    return res
+
+
+def uninstall(items, self_dir=None):
+    """items: [{rel}|{url}] -> [{ok, dir, error}]. Only ever touches things inside custom_nodes."""
+    base = os.path.abspath(cn_dir())
+    installed = find_installed()
+    out = []
+    for it in items:
+        try:
+            if it.get("rel"):
+                hit = next((x for x in installed if x["rel"] == it["rel"]), None)
+            else:
+                hit = match_installed(parse_repo(it.get("url")), installed)
+            if not hit:
+                raise ValueError("not installed")
+            path = os.path.abspath(hit["path"])
+            if not path.startswith(base + os.sep):
+                raise ValueError("refusing to touch anything outside custom_nodes")
+            if self_dir and path == os.path.abspath(self_dir):
+                raise ValueError("this node can't uninstall itself - delete its folder by hand")
+            if os.path.islink(path) or hit["isfile"]:
+                os.remove(path) if hit["isfile"] else os.unlink(path)  # symlink: remove the link only
+            else:
+                _rmtree(path)
+            if os.path.lexists(path):
+                raise ValueError("couldn't delete everything (files in use?)")
+            out.append({"ok": True, "dir": hit["dir"], "rel": hit["rel"]})
+        except Exception as ex:  # noqa: BLE001
+            out.append({"ok": False, "dir": it.get("rel") or it.get("url"), "error": str(ex)})
+    return out
+
+
+# --------------------------------------------------------------------------
+# GitHub API (private repos)
+# --------------------------------------------------------------------------
+def _gh_headers(tok):
+    h = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": UA}
+    if tok:
+        h["Authorization"] = f"Bearer {tok}"
+    return h
+
+
+def _gh_check(r):
+    if r.status_code == 401:
+        raise ValueError("GitHub rejected this token (expired or wrong)")
+    if r.status_code == 403:
+        if r.headers.get("X-RateLimit-Remaining") == "0":
+            raise ValueError("GitHub API rate limit reached - try again later (a token raises the limit)")
+        raise ValueError("GitHub says forbidden - the token lacks permission for this")
+    if r.status_code == 404:
+        raise ValueError("Not found (wrong user/org name, or the token can't see it)")
+    r.raise_for_status()
+
+
+def github_user(token):
+    tok = merge_tokens({"github": token})["github"]
+    if not tok:
+        raise ValueError("Enter a GitHub token first")
+    r = requests.get("https://api.github.com/user", headers=_gh_headers(tok), timeout=20)
+    _gh_check(r)
+    j = r.json()
+    return {"login": j.get("login"), "name": j.get("name"), "scopes": r.headers.get("X-OAuth-Scopes", "")}
+
+
+def github_repos(token, owner=""):
+    tok = merge_tokens({"github": token})["github"]
+    owner = (owner or "").strip().strip("/")
+    if not tok and not owner:
+        raise ValueError("Add a GitHub token (for your own + private repos) or type a user/org name for public repos")
+    if owner:
+        candidates = [f"https://api.github.com/orgs/{owner}/repos", f"https://api.github.com/users/{owner}/repos"]
+        params = {"per_page": 100, "type": "all", "sort": "pushed"}
+    else:
+        candidates = ["https://api.github.com/user/repos"]
+        params = {"per_page": 100, "visibility": "all", "sort": "pushed", "direction": "desc",
+                  "affiliation": "owner,collaborator,organization_member"}
+    raw, last_err = None, None
+    for base_url in candidates:
+        url, pages, items = base_url, 0, []
+        try:
+            while url and pages < 30:
+                r = requests.get(url, headers=_gh_headers(tok), params=params if pages == 0 else None, timeout=30)
+                if r.status_code == 404 and base_url != candidates[-1]:
+                    raise LookupError
+                _gh_check(r)
+                items.extend(r.json())
+                url = r.links.get("next", {}).get("url")
+                pages += 1
+            raw = items
+            break
+        except LookupError:
+            continue
+        except ValueError as e:
+            last_err = e
+            break
+    if raw is None:
+        raise last_err or ValueError("Couldn't list repositories")
+    out = []
+    for x in raw[:3000]:
+        text = " ".join([x.get("name") or "", x.get("description") or "", " ".join(x.get("topics") or [])])
+        out.append({
+            "full_name": x["full_name"], "url": x["html_url"], "private": bool(x.get("private")),
+            "fork": bool(x.get("fork")), "archived": bool(x.get("archived")),
+            "description": x.get("description") or "", "pushed_at": x.get("pushed_at") or "",
+            "comfy": bool(re.search(r"comfy", text, re.I)),
+        })
+    out.sort(key=lambda r: (not r["comfy"],))  # stable: ComfyUI-looking first, pushed order kept
+    return out
+
+
+def github_detect(token, names):
+    """{full_name: True/False/None} - True if the repo root has an __init__.py (i.e. it's a ComfyUI node pack)."""
+    from concurrent.futures import ThreadPoolExecutor
+    tok = merge_tokens({"github": token})["github"]
+    state = {"limited": False}
+
+    def one(n):
+        if not re.match(r"^[\w.-]+/[\w.-]+$", n or ""):
+            return n, False
+        try:
+            r = requests.get(f"https://api.github.com/repos/{n}/contents/__init__.py", headers=_gh_headers(tok), timeout=20)
+        except requests.RequestException:
+            return n, None
+        if r.status_code == 403 and r.headers.get("X-RateLimit-Remaining") == "0":
+            state["limited"] = True
+            return n, None
+        if r.status_code == 200:
+            return n, True
+        return n, False if r.status_code == 404 else None
+
+    with ThreadPoolExecutor(8) as ex:
+        res = dict(ex.map(one, list(names)[:80]))
+    if state["limited"] and all(v is None for v in res.values()):
+        raise ValueError("GitHub API rate limit reached - try again later")
+    return res
+
+
+# --------------------------------------------------------------------------
 # jobs
 # --------------------------------------------------------------------------
 JOBS = {}
@@ -489,7 +782,7 @@ def start_job(entries, opts, tokens, mode="install"):
         JOBS[job.id] = job
         for old in list(JOBS)[:-15]:
             JOBS.pop(old, None)
-    threading.Thread(target=_run, args=(job, entries, opts or {}, tokens or {}), daemon=True).start()
+    threading.Thread(target=_run, args=(job, entries, opts or {}, merge_tokens(tokens)), daemon=True).start()
     return job
 
 
